@@ -1,0 +1,65 @@
+#!/bin/bash
+#
+# list-anki-pending
+# Lists markdown files with anki_synced: false in YAML frontmatter
+#
+# Usage: list-anki-pending [OPTIONS] [DIRECTORY]
+#   DIRECTORY: Directory to scan (default: current directory)
+#   OPTIONS:
+#     --bash, --legacy  Use the slow bash implementation instead of Python
+#
+# Output: File paths of .md files with anki_synced: false
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Check for --bash or --legacy flag
+USE_BASH=false
+ARGS=()
+
+for arg in "$@"; do
+  if [[ "$arg" == "--bash" ]] || [[ "$arg" == "--legacy" ]]; then
+    USE_BASH=true
+  else
+    ARGS+=("$arg")
+  fi
+done
+
+# Use Python implementation by default (fast, no subprocess overhead)
+if [[ "$USE_BASH" == "false" ]] && command -v python3 &> /dev/null; then
+  exec python3 "$SCRIPT_DIR/list-anki-pending.py" "${ARGS[@]}"
+fi
+
+# Use slow bash implementation (--bash flag passed or Python unavailable)
+# (legacy code kept for compatibility)
+
+set -e
+
+SCAN_DIR="${ARGS[0]:-.}"
+
+if [ ! -d "$SCAN_DIR" ]; then
+  echo "Error: Directory not found: $SCAN_DIR" >&2
+  exit 1
+fi
+
+cd "$SCAN_DIR" 2>/dev/null || {
+  echo "Error: Cannot access directory: $SCAN_DIR" >&2
+  exit 1
+}
+
+for file in *.md; do
+  [ -e "$file" ] || continue
+
+  frontmatter=$(sed -n '/^---$/,/^---$/p' "$file" | sed '1d;$d' 2>/dev/null || true)
+
+  if [ -n "$frontmatter" ] && echo "$frontmatter" | grep -q 'anki_synced'; then
+    anki_synced=$(echo "$frontmatter" | yq -r '.anki_synced' 2>/dev/null)
+
+    if [ -z "$anki_synced" ]; then
+      anki_synced="null"
+    fi
+
+    if [ "$anki_synced" = "false" ]; then
+      echo "${SCAN_DIR%/}/${file}"
+    fi
+  fi
+done

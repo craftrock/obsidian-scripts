@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""
+Export pending SAT vocabulary words to Anki (Batch & Concurrent Version)
+
+This script automates the complete workflow for exporting SAT vocabulary words
+that have `anki_synced: false` in their markdown frontmatter to Anki.
+
+Features:
+- Concurrent pronunciation fetching (10x faster)
+- Batch AnkiConnect API calls (single request for all notes)
+- Proper error handling with partial failure support
+
+Usage:
+    export-pending-sat [DIRECTORY]
+
+Arguments:
+    DIRECTORY - Directory containing SAT vocab files (default: English/Vocabulary/SAT)
+"""
+
+import os
+import sys
+import subprocess
+import re
+import yaml
+import json
+import urllib.request
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import List, Dict, Tuple, Optional
+
+# Configuration
+ANKI_CONNECT_URL = "http://localhost:8765"
+ANKI_DECK = "English::Vocab::SAT"
+ANKI_MODEL = "SAT Word"
+SAT_VOCAB_DIR = "English/Vocabulary/SAT"
+MAX_WORKERS = 10  # Concurrent pronunciation fetches
+
+
+class VocabEntry:
+    """Represents a vocabulary entry to be processed"""
+    def __init__(self, filepath: Path, word: str, meaning: str, 
+                 example: str, pronunciation: str = ""):
+        self.filepath = filepath
+        self.word = word
+        self.meaning = meaning
+        self.example = example
+        self.pronunciation = pronunciation
+        self.audio_field = f"[sound:{word}.mp3]" if Path(f"audio/{word}.mp3").exists() else ""
+        self.error = None
+
+
+def get_pending_files(directory=SAT_VOCAB_DIR) -> List[str]:
+    """Get list of markdown files with anki_synced: false"""
+    script_path = Path(__file__).parent / ".." / "skills" / "list-anki-pending" / "list-anki-pending"
+    script_path = script_path.resolve()
+    
+    try:
+        result = subprocess.run(
+            [str(script_path), directory],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        files = [line.strip() for line in result.stdout.strip().split('\n') if line.strip()]
+        return files
+    except subprocess.CalledProcessError as e:
+        print(f"Error running list-anki-pending: {e}", file=sys.stderr)
+        return []
+
+
+def get_ipa_pronunciation(word: str) -> Tuple[str, str]:
+    """Fetch IPA pronunciation using phonetize. Returns (word, pronunciation)."""
+    try:
+        result = subprocess.run(
+            ["phonetize", word],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        return (word, result.stdout.strip())
+    except subprocess.CalledProcessError:
+        print(f"  Warning: Could not get pronunciation for '{word}'", file=sys.stderr)
+        return (word, "")
+
+
+def fetch_pronunciations_concurrent(words: List[str]) -> Dict[str, str]:
+    """Fetch pronunciations for multiple words concurrently."""
+    pronunciations = {}
+    
+    print(f"Fetching pronunciations for {len(words)} words concurrently...")
+    
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_to_word = {executor.submit(get_ipa_pronunciation, word): word for word in words}
+        
+        completed = 0
+        for future in as_completed(future_to_word):
+            word, pronunciation = future.result()
+            pronunciations[word] = pronunciation
+            completed += 1
+            if pronunciation:
+                print(f"  [{completed}/{len(words)}] {word}: {pronunciation}")
+            else:
+                print(f"  [{completed}/{len(words)}] {word}: (not found)")
+    
+    return pronunciations
+
+
+def parse_markdown_file(filepath: str) -> Optional[VocabEntry]:
+    """Parse markdown file and return VocabEntry or None on error."""
+    path = Path(filepath)
+    content = path.read_text()
+    
+    # Extract YAML frontmatter
+    frontmatter_match = re.search(r'^---\s*\n(.*?)\n---\s*\n', content, re.DOTALL)
+    if not frontmatter_match:
+        print(f"  ✗ No frontmatter found in {filepath}")
+        return None
+    
+    try:
+        frontmatter = yaml.safe_load(frontmatter_match.group(1))
+    except yaml.YAMLError as e:
+        print(f"  ✗ Error parsing YAML in {filepath}: {e}")
+        return None
+    
+    word = frontmatter.get('word', '')
+    meaning = frontmatter.get('meaning', '')
+    
+    if not word or not meaning:
+        print(f"  ✗ Missing word or meaning in {filepath}")
+        return None
+    
+    # Extract first example from Examples section
+    example = ""
+    examples_match = re.search(r'## 🧩 Examples\s*\n\s*-\s*(.+?)(?:\n\n|$)', content, re.DOTALL)
+    if examples_match:
+        example = examples_match.group(1).strip()
+    
+    return VocabEntry(path, word, meaning, example)
+
+
+def format_example_with_brackets(example: str) -> str:
+    """Replace **text** with [text] in example for Anki concealment"""
+    # Simply replace markdown bold syntax **text** with brackets [text]
+    # This matches any text between ** markers
+    return re.sub(r'\*\*(.*?)\*\*', r'[\1]', example)
+
+
+def add_notes_to_anki(entries: List[VocabEntry]) -> Tuple[List[VocabEntry], List[VocabEntry]]:
+    """Add multiple notes to Anki via batch API. Returns (successful, failed)."""
+    if not entries:
+        return [], []
+    
+    # Build note payloads
+    notes = []
+    for entry in entries:
+        formatted_example = format_example_with_brackets(entry.example) if entry.example else f"[{entry.word}]"
+        
+        note = {
+            "deckName": ANKI_DECK,
+            "modelName": ANKI_MODEL,
+            "fields": {
+                "Word": entry.word.lower(),
+                "Meaning": entry.meaning,
+                "Example": formatted_example,
+                "Audio": entry.audio_field
+            },
+            "tags": ["vocabulary", "sat-prep"]
+        }
+        notes.append(note)
+    
+    # Send batch request
+    payload = {
+        "action": "addNotes",
+        "version": 6,
+        "params": {
+            "notes": notes
+        }
+    }
+    
+    try:
+        req = urllib.request.Request(
+            ANKI_CONNECT_URL,
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST'
+        )
+        
+        with urllib.request.urlopen(req, timeout=30) as response:
+            result = json.loads(response.read().decode('utf-8'))
+            
+            if result.get('error'):
+                print(f"AnkiConnect error: {result['error']}", file=sys.stderr)
+                return [], entries
+            
+            # Process results - AnkiConnect returns null for failed notes
+            successful = []
+            failed = []
+            note_ids = result.get('result', [])
+            
+            for i, (entry, note_id) in enumerate(zip(entries, note_ids)):
+                if note_id is not None:
+                    entry.note_id = note_id
+                    successful.append(entry)
+                else:
+                    entry.error = "Failed to add note (duplicate or error)"
+                    failed.append(entry)
+            
+            return successful, failed
+            
+    except Exception as e:
+        print(f"Error adding notes to Anki: {e}", file=sys.stderr)
+        return [], entries
+
+
+def update_markdown_files(entries: List[VocabEntry]) -> None:
+    """Update markdown files to mark as synced and add pronunciation."""
+    for entry in entries:
+        try:
+            content = entry.filepath.read_text()
+            
+            # Update pronunciation field
+            if entry.pronunciation:
+                content = re.sub(
+                    r'^(pronunciation:).*$',
+                    f'\\1 {entry.pronunciation}',
+                    content,
+                    flags=re.MULTILINE
+                )
+            
+            # Update anki_synced field
+            content = re.sub(
+                r'^(anki_synced:).*$',
+                '\\1 true',
+                content,
+                flags=re.MULTILINE
+            )
+            
+            entry.filepath.write_text(content)
+            print(f"  ✓ Updated {entry.filepath}")
+        except Exception as e:
+            print(f"  ✗ Error updating {entry.filepath}: {e}", file=sys.stderr)
+
+
+def main():
+    """Main entry point - Gather-then-Batch workflow"""
+    # Get directory from command line or use default
+    directory = sys.argv[1] if len(sys.argv) > 1 else SAT_VOCAB_DIR
+    
+    print(f"{'=' * 60}")
+    print(f"SAT Vocabulary Export to Anki (Batch Mode)")
+    print(f"{'=' * 60}")
+    print(f"Directory: {directory}")
+    print(f"Deck: {ANKI_DECK}")
+    print(f"Model: {ANKI_MODEL}")
+    print(f"Max concurrent pronunciations: {MAX_WORKERS}")
+    print(f"{'=' * 60}\n")
+    
+    # Step 1: Get pending files
+    print("Step 1: Finding pending files...")
+    pending_files = get_pending_files(directory)
+    
+    if not pending_files:
+        print("No pending files found. All vocabulary words are synced!")
+        return 0
+    
+    print(f"Found {len(pending_files)} pending file(s):\n")
+    
+    # Step 2: Parse all files upfront
+    print("Step 2: Parsing markdown files...")
+    entries = []
+    parse_failed = []
+    
+    for filepath in pending_files:
+        entry = parse_markdown_file(filepath)
+        if entry:
+            entries.append(entry)
+            print(f"  ✓ {filepath} -> '{entry.word}'")
+        else:
+            parse_failed.append(filepath)
+    
+    print(f"\nParsed {len(entries)}/{len(pending_files)} files successfully\n")
+    
+    if not entries:
+        print("No valid entries to process!")
+        return 1
+    
+    # Step 3: Fetch all pronunciations concurrently
+    print("Step 3: Fetching pronunciations concurrently...")
+    words = [e.word for e in entries]
+    pronunciations = fetch_pronunciations_concurrent(words)
+    
+    # Attach pronunciations to entries
+    for entry in entries:
+        entry.pronunciation = pronunciations.get(entry.word, "")
+    
+    print(f"\nFetched {len([p for p in pronunciations.values() if p])} pronunciations\n")
+    
+    # Step 4: Build notes and add to Anki in batch
+    print(f"Step 4: Adding {len(entries)} notes to Anki (batch API)...")
+    successful, failed = add_notes_to_anki(entries)
+    
+    print(f"  ✓ Successfully added: {len(successful)}")
+    if failed:
+        print(f"  ✗ Failed: {len(failed)}")
+        for entry in failed:
+            print(f"      - {entry.filepath}: {entry.error}")
+    
+    print()
+    
+    # Step 5: Update markdown files for successful entries
+    print(f"Step 5: Updating {len(successful)} markdown files...")
+    update_markdown_files(successful)
+    
+    print()
+    
+    # Summary
+    print(f"{'=' * 60}")
+    print(f"Export Complete!")
+    print(f"  Total files: {len(pending_files)}")
+    print(f"  Parsed successfully: {len(entries)}")
+    print(f"  Added to Anki: {len(successful)}")
+    print(f"  Failed to add: {len(failed)}")
+    if parse_failed:
+        print(f"  Failed to parse: {len(parse_failed)}")
+        for f in parse_failed:
+            print(f"    - {f}")
+    print(f"{'=' * 60}")
+    
+    return 0 if len(failed) == 0 and len(parse_failed) == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
